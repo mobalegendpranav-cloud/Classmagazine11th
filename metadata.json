@@ -1,0 +1,6 @@
+{
+  "name": "Galerie Lumière",
+  "description": "A minimalist, infinite 3D modern art museum experience built with Three.js.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
