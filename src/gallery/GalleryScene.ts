@@ -7,11 +7,11 @@ import {
 } from '../data/artworks';
 import {
   createArchitecturalWashCanvas,
+  createBacklitGlowCanvas,
   createDustMoteCanvas,
   createFrameShadowCanvas,
   createLightOakFloorTextures,
   createPlasterTextures,
-  createSpotlightHaloCanvas,
   renderPlaqueCanvas,
   renderProceduralArtworkCanvas,
 } from './artworkGenerator';
@@ -49,18 +49,24 @@ import {
   INNER_WALL_RADIUS,
   OUTER_WALL_RADIUS,
   RING_CONFIG,
+  RingPoint3,
+  SPOTLIGHT_POOL_SIZE,
   TWO_PI,
+  WallSide,
   WallSlotPlacement,
+  computeBacklitGlowOpacity,
   computeClampedLookAngles,
   computeCurvedWallStandoff,
   computeEditorialBoardFocusPose,
   computeFocusCameraPose,
+  computeResponsiveVerticalFov,
+  computeTouchWalkAndLookStep,
   createRingArtworkSlots,
   dampAngle,
   dampValue,
   findNearestSlotForArtwork,
-  getNearestRingBays,
   getRingPoint,
+  selectNearestSpotlightTargets,
   shortestAngleDelta,
   stepAngularLocomotion,
 } from './ringMath';
@@ -108,6 +114,17 @@ interface ArtworkVisualRef {
   artMaterial: THREE.MeshStandardMaterial;
   haloMaterial: THREE.MeshBasicMaterial;
   hoverAmount: number;
+  glowAmount: number;
+}
+
+interface SpotlightTargetEntry {
+  id: string;
+  kind: 'painting' | 'editorial' | 'pedestal' | 'ansh';
+  theta: number;
+  lampPos: RingPoint3;
+  aimPos: RingPoint3;
+  slotId?: number;
+  pedestal?: BookPedestal;
 }
 
 const _raycaster = new THREE.Raycaster();
@@ -156,12 +173,10 @@ const DAY_HEMI_GROUND = new THREE.Color(0xd0c4b2);
 const NIGHT_HEMI_GROUND = new THREE.Color(0x1e1c1a);
 const DAY_DIR_COLOR = new THREE.Color(0xfff4e4);
 const NIGHT_DIR_COLOR = new THREE.Color(0xffe7c6);
-const DAY_SPOT_COLOR = new THREE.Color(0xfff1da);
-const NIGHT_SPOT_COLOR = new THREE.Color(0xffd79a);
-const DAY_PED_SPOT_COLOR = new THREE.Color(0xfff2dd);
-const NIGHT_PED_SPOT_COLOR = new THREE.Color(0xffd79a);
-const DAY_HALO_COLOR = new THREE.Color(0xfff1d8);
-const NIGHT_HALO_COLOR = new THREE.Color(0xffd79a);
+const DAY_SPOT_COLOR = new THREE.Color(0xffe6ba);
+const NIGHT_SPOT_COLOR = new THREE.Color(0xffcf7d);
+const DAY_PED_SPOT_COLOR = new THREE.Color(0xffe9c2);
+const NIGHT_PED_SPOT_COLOR = new THREE.Color(0xffcf7d);
 const DAY_LENS_EMISSIVE = new THREE.Color(0xffebd0);
 const NIGHT_LENS_EMISSIVE = new THREE.Color(0xffd28e);
 const DAY_DUST_COLOR = new THREE.Color(0xfff4de);
@@ -232,6 +247,88 @@ function buildAnnularStripGeometry(
   return geo;
 }
 
+/**
+ * Builds an open cylindrical curved wall with explicit corridor-facing winding
+ * and freshly computed smooth vertex normals (including seamless 0/2π seam
+ * normal averaging) so neither inner nor outer curved walls rely on flipped
+ * BackSide shading.
+ */
+function buildCurvedWallCylinderGeometry(
+  radius: number,
+  height: number,
+  radialSegments: number,
+  faceInward: boolean,
+): THREE.BufferGeometry {
+  const geo = new THREE.CylinderGeometry(
+    radius,
+    radius,
+    height,
+    radialSegments,
+    1,
+    true,
+  );
+  if (faceInward && geo.index) {
+    const idx = geo.index.array;
+    for (let i = 0; i < idx.length; i += 3) {
+      const tmp = idx[i + 1];
+      idx[i + 1] = idx[i + 2];
+      idx[i + 2] = tmp;
+    }
+    geo.index.needsUpdate = true;
+  }
+  geo.computeVertexNormals();
+
+  // Weld seam column normals (col 0 and col radialSegments) across 0/2π wrap
+  const normAttr = geo.getAttribute('normal') as THREE.BufferAttribute;
+  const cols = radialSegments + 1;
+  for (let row = 0; row <= 1; row++) {
+    const first = row * cols;
+    const last = first + radialSegments;
+    const nx = normAttr.getX(first) + normAttr.getX(last);
+    const ny = normAttr.getY(first) + normAttr.getY(last);
+    const nz = normAttr.getZ(first) + normAttr.getZ(last);
+    const len = Math.hypot(nx, ny, nz) || 1;
+    normAttr.setXYZ(first, nx / len, ny / len, nz / len);
+    normAttr.setXYZ(last, nx / len, ny / len, nz / len);
+  }
+  normAttr.needsUpdate = true;
+
+  return geo;
+}
+
+/**
+ * Builds a subtly curved backing glow plane sized ~1.35x wider and taller than
+ * its framed canvas, hugging the curved corridor plaster cleanly behind the 3D
+ * frame without ever clipping into the concave outer wall or floating off the
+ * convex inner wall.
+ */
+function buildCurvedBacklitPlaneGeometry(
+  width: number,
+  height: number,
+  wallSide: WallSide,
+  wallRadius: number,
+  standoff: number,
+  segments = 20,
+): THREE.BufferGeometry {
+  const geo = new THREE.PlaneGeometry(width, height, segments, 1);
+  const posAttr = geo.getAttribute('position') as THREE.BufferAttribute;
+  // Stays >10mm clear of inscribed curved-wall polygon chords while remaining
+  // strictly behind the opaque frame backing panel at z = +0.002
+  const wallClearance = 0.016;
+
+  for (let i = 0; i < posAttr.count; i++) {
+    const x = posAttr.getX(i);
+    const sagitta =
+      wallRadius - Math.sqrt(Math.max(0.01, wallRadius * wallRadius - x * x));
+    const wallLocalZ =
+      wallSide === 'inner' ? -standoff - sagitta : -standoff + sagitta;
+    posAttr.setZ(i, wallLocalZ + wallClearance);
+  }
+  posAttr.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
 export class GallerySceneEngine {
   private container: HTMLElement;
   private callbacks: GalleryCallbacks;
@@ -252,16 +349,17 @@ export class GallerySceneEngine {
   private atmosphere: GalleryAtmosphereHandle | null = null;
   private editorialHitMesh: THREE.Mesh | null = null;
   private editorialPanelMat: THREE.MeshStandardMaterial | null = null;
+  private editorialHaloMaterial: THREE.MeshBasicMaterial | null = null;
   private editorialFrameGroup: THREE.Group | null = null;
   private editorialHoverAmount = 0;
+  private editorialGlowAmount = 0;
 
   private isCharacterSpeaking = false;
-  private pedestalSpotLight: THREE.SpotLight | null = null;
-  private pedestalSpotTarget: THREE.Object3D | null = null;
 
   private hemiLight: THREE.HemisphereLight | null = null;
   private dirLight: THREE.DirectionalLight | null = null;
   private pooledSpotLights: Array<{ light: THREE.SpotLight; target: THREE.Object3D }> = [];
+  private spotlightTargets: SpotlightTargetEntry[] = [];
   private dustPoints: THREE.Points | null = null;
   private dustMat: THREE.PointsMaterial | null = null;
   private dustPolarData: Float32Array = new Float32Array(0);
@@ -338,6 +436,9 @@ export class GallerySceneEngine {
   private lastPointerY = 0;
   private pointerDragDistance = 0;
   private pointerType = 'mouse';
+  private touchWalkVelocity = 0;
+  private lastTouchMoveMs = 0;
+  private orientationResizeTimeout = 0;
 
   // Live Book Mode drag-to-turn state
   private bookPageDrag: {
@@ -397,9 +498,12 @@ export class GallerySceneEngine {
       RING_CONFIG.fogFar,
     );
 
-    const width = container.clientWidth || window.innerWidth;
-    const height = container.clientHeight || window.innerHeight;
-    this.camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 85);
+    const width = Math.max(1, container.clientWidth || window.innerWidth);
+    const height = Math.max(1, container.clientHeight || window.innerHeight);
+    const aspect = width / height;
+    const initialFov = computeResponsiveVerticalFov(aspect, 78, 50, 88);
+    this.camera = new THREE.PerspectiveCamera(initialFov, aspect, 0.1, 85);
+    this.camera.updateProjectionMatrix();
     const startRadius = computeWalkingRadiusAtTheta(
       initialTheta,
       WALKING_OBSTACLES,
@@ -432,7 +536,10 @@ export class GallerySceneEngine {
     this.renderer.domElement.style.display = 'block';
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
+    this.renderer.domElement.style.touchAction = 'none';
+    this.renderer.domElement.style.overscrollBehavior = 'none';
     this.renderer.domElement.setAttribute('data-testid', 'gallery-canvas');
+    this.renderer.domElement.dataset.cameraFov = initialFov.toFixed(1);
     container.appendChild(this.renderer.domElement);
 
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
@@ -701,6 +808,7 @@ export class GallerySceneEngine {
       this.callbacks.onIntroComplete?.();
     }
 
+    this.touchWalkVelocity = 0;
     this.markHasMoved();
 
     if (section.bookId) {
@@ -854,52 +962,29 @@ export class GallerySceneEngine {
     this.dirLight.position.set(14, 18, 10);
     this.scene.add(this.dirLight);
 
-    // 4 pooled real-time track SpotLights aimed tightly at the nearest framed artworks
-    for (let i = 0; i < 4; i++) {
+    // Unified pool of 6 active track SpotLights dynamically following the 6 closest
+    // paintings, pedestals, Editorial Foreword board, and Ansh around the camera angle
+    for (let i = 0; i < SPOTLIGHT_POOL_SIZE; i++) {
       const spot = new THREE.SpotLight(
         DAY_SPOT_COLOR.getHex(),
-        2.5,
-        11.8,
-        0.6,
-        0.64,
+        2.2,
+        14.0,
+        Math.PI / 4,
+        0.85,
         1.6,
       );
       const target = new THREE.Object3D();
       this.scene.add(target);
       spot.target = target;
-      spot.position.set(RING_CONFIG.centerRadius, 4.2, 0);
+      spot.position.set(RING_CONFIG.centerRadius, 4.46, 0);
       this.scene.add(spot);
       this.pooledSpotLights.push({ light: spot, target });
     }
-
-    // Dedicated warm overhead reading SpotLight aimed straight at the nearest open book
-    this.pedestalSpotLight = new THREE.SpotLight(
-      DAY_PED_SPOT_COLOR.getHex(),
-      1.25,
-      9.5,
-      0.52,
-      0.6,
-      1.5,
-    );
-    this.pedestalSpotTarget = new THREE.Object3D();
-    this.scene.add(this.pedestalSpotTarget);
-    this.pedestalSpotLight.target = this.pedestalSpotTarget;
-    const firstPedTop = getPedestalWorldPosition(
-      MAGAZINE_BOOKS[0],
-      RING_CONFIG.corridorHeight - 0.88,
-    );
-    const firstPedBook = getPedestalWorldPosition(
-      MAGAZINE_BOOKS[0],
-      BOOK_DIMENSIONS.bookCenterY,
-    );
-    this.pedestalSpotLight.position.set(firstPedTop.x, firstPedTop.y, firstPedTop.z);
-    this.pedestalSpotTarget.position.set(firstPedBook.x, firstPedBook.y, firstPedBook.z);
-    this.scene.add(this.pedestalSpotLight);
   }
 
   private buildCurvedRingGallery() {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    const radialSegments = 144;
+    const radialSegments = 200;
     const height = RING_CONFIG.corridorHeight;
     const innerR = INNER_WALL_RADIUS;
     const outerR = OUTER_WALL_RADIUS;
@@ -932,8 +1017,9 @@ export class GallerySceneEngine {
     floorBump.wrapS = THREE.RepeatWrapping;
     floorBump.wrapT = THREE.RepeatWrapping;
 
-    const haloTexture = new THREE.CanvasTexture(createSpotlightHaloCanvas());
-    haloTexture.colorSpace = THREE.SRGBColorSpace;
+    const backlitGlowTexture = new THREE.CanvasTexture(createBacklitGlowCanvas());
+    backlitGlowTexture.colorSpace = THREE.SRGBColorSpace;
+    backlitGlowTexture.anisotropy = maxAniso;
 
     const frameShadowTexture = new THREE.CanvasTexture(createFrameShadowCanvas());
 
@@ -943,7 +1029,7 @@ export class GallerySceneEngine {
       floorAlbedo,
       floorRoughness,
       floorBump,
-      haloTexture,
+      backlitGlowTexture,
       frameShadowTexture,
     );
 
@@ -951,10 +1037,10 @@ export class GallerySceneEngine {
       color: DAY_WALL_COLOR.clone(),
       map: plasterAlbedo,
       bumpMap: plasterBump,
-      bumpScale: 0.011,
-      roughness: 0.91,
+      bumpScale: 0.008,
+      roughness: 0.92,
       metalness: 0.0,
-      envMapIntensity: 0.22,
+      envMapIntensity: 0.2,
       side: THREE.FrontSide,
     });
 
@@ -962,11 +1048,11 @@ export class GallerySceneEngine {
       color: DAY_WALL_COLOR.clone(),
       map: plasterAlbedo,
       bumpMap: plasterBump,
-      bumpScale: 0.011,
-      roughness: 0.91,
+      bumpScale: 0.008,
+      roughness: 0.92,
       metalness: 0.0,
-      envMapIntensity: 0.22,
-      side: THREE.BackSide,
+      envMapIntensity: 0.2,
+      side: THREE.FrontSide,
     });
 
     const floorMat = new THREE.MeshStandardMaterial({
@@ -1055,10 +1141,20 @@ export class GallerySceneEngine {
       metalness: 0.05,
     });
 
+    // Solid opaque dark backing panel material that strictly blocks the backlit halo
+    // behind every framed canvas and mat board via hardware depth buffer occlusion
+    const frameBackingMat = new THREE.MeshBasicMaterial({
+      color: 0x141312,
+      transparent: false,
+      depthWrite: true,
+    });
+
+    // Low-glare archival cream-white mat board catching warm tungsten ambiance
     const linenMatBorderMat = new THREE.MeshStandardMaterial({
-      color: 0xf6f3ec,
-      roughness: 0.93,
+      color: 0xfff3db,
+      roughness: 0.96,
       metalness: 0.0,
+      envMapIntensity: 0.08,
     });
 
     const plaqueSideMat = new THREE.MeshStandardMaterial({
@@ -1070,7 +1166,7 @@ export class GallerySceneEngine {
     const frameShadowMat = new THREE.MeshBasicMaterial({
       map: frameShadowTexture,
       transparent: true,
-      opacity: 0.65,
+      opacity: 0.58,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -1,
@@ -1092,6 +1188,7 @@ export class GallerySceneEngine {
       blackFrameMat,
       oakFrameMat,
       spacerCleatMat,
+      frameBackingMat,
       linenMatBorderMat,
       plaqueSideMat,
       frameShadowMat,
@@ -1109,24 +1206,20 @@ export class GallerySceneEngine {
     floorMesh.position.y = 0;
     this.scene.add(floorMesh);
 
-    const innerWallGeo = new THREE.CylinderGeometry(
-      innerR,
+    const innerWallGeo = buildCurvedWallCylinderGeometry(
       innerR,
       height,
       radialSegments,
-      1,
-      true,
+      false,
     );
     const innerWallMesh = new THREE.Mesh(innerWallGeo, innerWallMat);
     innerWallMesh.position.y = height / 2;
     this.scene.add(innerWallMesh);
 
-    const outerWallGeo = new THREE.CylinderGeometry(
-      outerR,
+    const outerWallGeo = buildCurvedWallCylinderGeometry(
       outerR,
       height,
       radialSegments,
-      1,
       true,
     );
     const outerWallMesh = new THREE.Mesh(outerWallGeo, outerWallMat);
@@ -1259,7 +1352,7 @@ export class GallerySceneEngine {
       opacity: 0.08,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-      side: THREE.BackSide,
+      side: THREE.FrontSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -1281,31 +1374,27 @@ export class GallerySceneEngine {
       opacity: 0.0,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
-      side: THREE.BackSide,
+      side: THREE.FrontSide,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
     });
 
     const topWashH = 1.05;
-    const innerTopWashGeo = new THREE.CylinderGeometry(
-      innerR + 0.006,
+    const innerTopWashGeo = buildCurvedWallCylinderGeometry(
       innerR + 0.006,
       topWashH,
       radialSegments,
-      1,
-      true,
+      false,
     );
     const innerTopWash = new THREE.Mesh(innerTopWashGeo, coveWashInnerMat);
     innerTopWash.position.y = height - topWashH / 2;
     this.scene.add(innerTopWash);
 
-    const outerTopWashGeo = new THREE.CylinderGeometry(
-      outerR - 0.006,
+    const outerTopWashGeo = buildCurvedWallCylinderGeometry(
       outerR - 0.006,
       topWashH,
       radialSegments,
-      1,
       true,
     );
     const outerTopWash = new THREE.Mesh(outerTopWashGeo, coveWashOuterMat);
@@ -1313,24 +1402,20 @@ export class GallerySceneEngine {
     this.scene.add(outerTopWash);
 
     const baseWashH = 0.42;
-    const innerBaseWashGeo = new THREE.CylinderGeometry(
-      innerR + 0.007,
+    const innerBaseWashGeo = buildCurvedWallCylinderGeometry(
       innerR + 0.007,
       baseWashH,
       radialSegments,
-      1,
-      true,
+      false,
     );
     const innerBaseWash = new THREE.Mesh(innerBaseWashGeo, baseWashInnerMat);
     innerBaseWash.position.y = 0.07 + baseWashH / 2;
     this.scene.add(innerBaseWash);
 
-    const outerBaseWashGeo = new THREE.CylinderGeometry(
-      outerR - 0.007,
+    const outerBaseWashGeo = buildCurvedWallCylinderGeometry(
       outerR - 0.007,
       baseWashH,
       radialSegments,
-      1,
       true,
     );
     const outerBaseWash = new THREE.Mesh(outerBaseWashGeo, baseWashOuterMat);
@@ -1449,6 +1534,15 @@ export class GallerySceneEngine {
     for (let i = 0; i < ARTWORKS.length; i++) {
       const artwork = ARTWORKS[i];
       let artTexture: THREE.Texture;
+      const configureCrispArtTexture = (tex: THREE.Texture) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = maxAniso;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.needsUpdate = true;
+      };
+
       if (artwork.imageUrl) {
         const placeholder = new THREE.DataTexture(paperPlaceholderData, 1, 1, THREE.RGBAFormat);
         placeholder.colorSpace = THREE.SRGBColorSpace;
@@ -1457,8 +1551,7 @@ export class GallerySceneEngine {
       } else {
         const proceduralCanvas = renderProceduralArtworkCanvas(artwork, 1);
         const canvasTex = new THREE.CanvasTexture(proceduralCanvas);
-        canvasTex.colorSpace = THREE.SRGBColorSpace;
-        canvasTex.anisotropy = maxAniso;
+        configureCrispArtTexture(canvasTex);
         artTexture = canvasTex;
       }
       sharedArtTextures.push(artTexture);
@@ -1469,8 +1562,7 @@ export class GallerySceneEngine {
         textureLoader.load(
           artwork.imageUrl,
           (loadedTex) => {
-            loadedTex.colorSpace = THREE.SRGBColorSpace;
-            loadedTex.anisotropy = maxAniso;
+            configureCrispArtTexture(loadedTex);
             this.disposables.push(loadedTex);
             for (const visual of this.artworkVisuals) {
               if (visual.slot.artworkIndex === idx) {
@@ -1483,8 +1575,7 @@ export class GallerySceneEngine {
           () => {
             const fallbackCanvas = renderProceduralArtworkCanvas(artwork, 1);
             const fallbackTex = new THREE.CanvasTexture(fallbackCanvas);
-            fallbackTex.colorSpace = THREE.SRGBColorSpace;
-            fallbackTex.anisotropy = maxAniso;
+            configureCrispArtTexture(fallbackTex);
             this.disposables.push(fallbackTex);
             for (const visual of this.artworkVisuals) {
               if (visual.slot.artworkIndex === idx) {
@@ -1525,58 +1616,16 @@ export class GallerySceneEngine {
     );
 
     this.slots = createRingArtworkSlots(artworkOuterWidths, RING_CONFIG.bayCount);
+    this.spotlightTargets = [];
+    const spotLampY = height - 0.44;
 
-    for (const slot of this.slots) {
-      const artwork = ARTWORKS[slot.artworkIndex];
-      const { width: artW, height: artH } = getArtworkPhysicalSize(
-        artwork.aspectRatio,
-        artwork.imageAspect,
-      );
-      const innerW = artW + matMargin * 2;
-      const innerH = artH + matMargin * 2;
-      const outerW = innerW + frameBorder * 2;
-      const outerH = innerH + frameBorder * 2;
-      const standoff = computeCurvedWallStandoff(slot.wallSide, outerW);
-
-      const haloRadius =
-        slot.wallSide === 'inner' ? innerR + 0.008 : outerR - 0.008;
-      const haloArcLength = 5.2 / haloRadius;
-      const phiCenter = slot.theta + Math.PI / 2;
-      const haloGeo = new THREE.CylinderGeometry(
-        haloRadius,
-        haloRadius,
-        4.6,
-        12,
-        1,
-        true,
-        phiCenter - haloArcLength / 2,
-        haloArcLength,
-      );
-      const haloMaterial = new THREE.MeshBasicMaterial({
-        color: DAY_HALO_COLOR.clone(),
-        map: haloTexture,
-        transparent: true,
-        opacity: 0.24,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-        side: slot.wallSide === 'inner' ? THREE.FrontSide : THREE.BackSide,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
-      });
-      this.disposables.push(haloGeo, haloMaterial);
-      const haloMesh = new THREE.Mesh(haloGeo, haloMaterial);
-      haloMesh.position.y = RING_CONFIG.artworkCenterY + 0.25;
-      this.scene.add(haloMesh);
-
-      const lampRadius = slot.wallSide === 'inner' ? innerTrackR : outerTrackR;
-      const lampPos = getRingPoint(slot.theta, lampRadius, trackY - 0.015);
+    const mountTrackFixture = (theta: number, wallSide: WallSide) => {
+      const lampRadius = wallSide === 'inner' ? innerTrackR : outerTrackR;
+      const lampPos = getRingPoint(theta, lampRadius, trackY - 0.015);
       const fixture = new THREE.Group();
       fixture.position.set(lampPos.x, lampPos.y, lampPos.z);
       fixture.rotation.y =
-        slot.wallSide === 'inner'
-          ? slot.theta - Math.PI / 2
-          : slot.theta + Math.PI / 2;
+        wallSide === 'inner' ? theta - Math.PI / 2 : theta + Math.PI / 2;
 
       const stem = new THREE.Mesh(lampStemGeo, trackRailMat);
       stem.position.y = -0.055;
@@ -1600,16 +1649,71 @@ export class GallerySceneEngine {
 
       fixture.add(head);
       this.scene.add(fixture);
+    };
+
+    for (const slot of this.slots) {
+      const artwork = ARTWORKS[slot.artworkIndex];
+      const { width: artW, height: artH } = getArtworkPhysicalSize(
+        artwork.aspectRatio,
+        artwork.imageAspect,
+      );
+      const innerW = artW + matMargin * 2;
+      const innerH = artH + matMargin * 2;
+      const outerW = innerW + frameBorder * 2;
+      const outerH = innerH + frameBorder * 2;
+      const standoff = computeCurvedWallStandoff(slot.wallSide, outerW);
+
+      mountTrackFixture(slot.theta, slot.wallSide);
+
+      const lampRadius = slot.wallSide === 'inner' ? innerTrackR : outerTrackR;
+      this.spotlightTargets.push({
+        id: `painting-${slot.slotId}`,
+        kind: 'painting',
+        theta: slot.theta,
+        lampPos: getRingPoint(slot.theta, lampRadius, spotLampY),
+        aimPos: {
+          x: slot.position.x,
+          y: slot.position.y,
+          z: slot.position.z,
+        },
+        slotId: slot.slotId,
+      });
 
       const wallAnchor = new THREE.Group();
       wallAnchor.position.set(slot.position.x, slot.position.y, slot.position.z);
       wallAnchor.rotation.y = slot.rotationY;
       this.scene.add(wallAnchor);
 
+      // Soft warm-white/soft-amber backlit halo plane (1.35x frame size) strictly
+      // behind the opaque frame backing panel (depthTest: true, depthWrite: false, renderOrder: 1)
+      const wallRadius = slot.wallSide === 'inner' ? innerR : outerR;
+      const backlitGeo = buildCurvedBacklitPlaneGeometry(
+        outerW * 1.35,
+        outerH * 1.35,
+        slot.wallSide,
+        wallRadius,
+        standoff,
+        20,
+      );
+      const haloMaterial = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        map: backlitGlowTexture,
+        transparent: true,
+        opacity: computeBacklitGlowOpacity(0, 0),
+        blending: THREE.AdditiveBlending,
+        depthTest: true,
+        depthWrite: false,
+      });
+      this.disposables.push(backlitGeo, haloMaterial);
+      const backlitMesh = new THREE.Mesh(backlitGeo, haloMaterial);
+      backlitMesh.renderOrder = 1;
+      wallAnchor.add(backlitMesh);
+
       const shadowGeo = new THREE.PlaneGeometry(outerW + 0.28, outerH + 0.28);
       this.disposables.push(shadowGeo);
       const shadowPlane = new THREE.Mesh(shadowGeo, frameShadowMat);
       shadowPlane.position.set(0, -0.02, -0.004);
+      shadowPlane.renderOrder = 0;
       wallAnchor.add(shadowPlane);
 
       const cleatDepth = standoff + 0.032;
@@ -1622,6 +1726,15 @@ export class GallerySceneEngine {
       const frameRoot = new THREE.Group();
       wallAnchor.add(frameRoot);
 
+      // Full-frame solid opaque dark backing panel (depthWrite: true, renderOrder: 2)
+      // guarantees the backlit glow is 100% occluded behind the frame, mat, and drawing
+      const backingGeo = new THREE.PlaneGeometry(outerW, outerH);
+      this.disposables.push(backingGeo);
+      const backingMesh = new THREE.Mesh(backingGeo, frameBackingMat);
+      backingMesh.position.set(0, 0, 0.002);
+      backingMesh.renderOrder = 2;
+      frameRoot.add(backingMesh);
+
       const chosenFrameMat = artwork.frameStyle === 'oak' ? oakFrameMat : blackFrameMat;
       const topRailGeo = new THREE.BoxGeometry(outerW, frameBorder, frameDepth);
       const sideRailGeo = new THREE.BoxGeometry(frameBorder, innerH, frameDepth);
@@ -1629,40 +1742,45 @@ export class GallerySceneEngine {
 
       const topRail = new THREE.Mesh(topRailGeo, chosenFrameMat);
       topRail.position.set(0, innerH / 2 + frameBorder / 2, frameDepth / 2);
+      topRail.renderOrder = 2;
       frameRoot.add(topRail);
 
       const bottomRail = new THREE.Mesh(topRailGeo, chosenFrameMat);
       bottomRail.position.set(0, -(innerH / 2 + frameBorder / 2), frameDepth / 2);
+      bottomRail.renderOrder = 2;
       frameRoot.add(bottomRail);
 
       const leftRail = new THREE.Mesh(sideRailGeo, chosenFrameMat);
       leftRail.position.set(-(innerW / 2 + frameBorder / 2), 0, frameDepth / 2);
+      leftRail.renderOrder = 2;
       frameRoot.add(leftRail);
 
       const rightRail = new THREE.Mesh(sideRailGeo, chosenFrameMat);
       rightRail.position.set(innerW / 2 + frameBorder / 2, 0, frameDepth / 2);
+      rightRail.renderOrder = 2;
       frameRoot.add(rightRail);
 
       const matGeo = new THREE.PlaneGeometry(innerW, innerH);
       this.disposables.push(matGeo);
       const matMesh = new THREE.Mesh(matGeo, linenMatBorderMat);
       matMesh.position.set(0, 0, 0.032);
+      matMesh.renderOrder = 2;
       frameRoot.add(matMesh);
 
+      // Low-glare warm cream standard material preserving deep black pencil lines
       const artMaterial = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
+        color: 0xfff3db,
         map: sharedArtTextures[slot.artworkIndex],
-        roughness: 0.92,
+        roughness: 0.96,
         metalness: 0.0,
-        envMapIntensity: 0.16,
-        emissive: new THREE.Color(0xfff1d6),
-        emissiveIntensity: 0.0,
+        envMapIntensity: 0.08,
       });
       const artGeo = new THREE.PlaneGeometry(artW, artH);
       this.disposables.push(artMaterial, artGeo);
 
       const artMesh = new THREE.Mesh(artGeo, artMaterial);
       artMesh.position.set(0, 0, 0.044);
+      artMesh.renderOrder = 2;
       frameRoot.add(artMesh);
 
       const hitGeo = new THREE.PlaneGeometry(outerW + 0.14, outerH + 0.14);
@@ -1699,6 +1817,7 @@ export class GallerySceneEngine {
         artMaterial,
         haloMaterial,
         hoverAmount: 0,
+        glowAmount: 0,
       };
 
       this.artworkVisuals.push(visualRef);
@@ -1756,6 +1875,15 @@ export class GallerySceneEngine {
       this.bookPedestals.push(pedestal);
       this.interactableMeshes.push(pedestal.bookOverviewHitMesh);
       this.bookByOverviewMesh.set(pedestal.bookOverviewHitMesh, pedestal);
+
+      this.spotlightTargets.push({
+        id: `pedestal-${book.id}`,
+        kind: 'pedestal',
+        theta: book.theta,
+        lampPos: getPedestalWorldPosition(book, RING_CONFIG.corridorHeight - 0.88),
+        aimPos: getPedestalWorldPosition(book, BOOK_DIMENSIONS.bookCenterY),
+        pedestal,
+      });
     }
 
     // -------------------------------------------------------------------------
@@ -1767,6 +1895,22 @@ export class GallerySceneEngine {
     this.scene.add(this.anshCharacter.root);
     this.interactableMeshes.push(this.anshCharacter.hitMesh);
 
+    this.spotlightTargets.push({
+      id: 'ansh',
+      kind: 'ansh',
+      theta: ANSH_CONFIG.theta,
+      lampPos: getRingPoint(
+        ANSH_CONFIG.theta - 0.044,
+        RING_CONFIG.centerRadius + ANSH_CONFIG.radialOffset + 0.78,
+        RING_CONFIG.corridorHeight - 0.38,
+      ),
+      aimPos: {
+        x: this.anshCharacter.worldPos.x,
+        y: 1.44,
+        z: this.anshCharacter.worldPos.z,
+      },
+    });
+
     // -------------------------------------------------------------------------
     // Section IV — Clickable Editorial Foreword Framed Feature Panel
     // -------------------------------------------------------------------------
@@ -1775,28 +1919,65 @@ export class GallerySceneEngine {
     const editorialTex = new THREE.CanvasTexture(editorialCanvas);
     editorialTex.colorSpace = THREE.SRGBColorSpace;
     editorialTex.anisotropy = maxAniso;
+    editorialTex.minFilter = THREE.LinearMipmapLinearFilter;
+    editorialTex.magFilter = THREE.LinearFilter;
+    editorialTex.generateMipmaps = true;
+    editorialTex.needsUpdate = true;
     const editorialPanelMat = new THREE.MeshStandardMaterial({
-      color: 0xf4f0e7,
+      color: 0xfff3db,
       map: editorialTex,
-      roughness: 0.92,
+      roughness: 0.96,
       metalness: 0.0,
-      envMapIntensity: 0.14,
-      emissive: new THREE.Color(0xfff1d6),
-      emissiveIntensity: 0.0,
+      envMapIntensity: 0.08,
     });
     this.editorialPanelMat = editorialPanelMat;
 
     const edW = EDITORIAL_BOARD_W;
     const edH = EDITORIAL_BOARD_H;
+    const edOuterW = edW + 0.14;
+    const edOuterH = edH + 0.14;
     const edStandoff = computeCurvedWallStandoff('outer', edW + 0.16);
     const edPos = getRingPoint(
       editorialTheta,
       outerR - edStandoff,
       RING_CONFIG.artworkCenterY,
     );
+    mountTrackFixture(editorialTheta, 'outer');
+
+    this.spotlightTargets.push({
+      id: 'editorial',
+      kind: 'editorial',
+      theta: editorialTheta,
+      lampPos: getRingPoint(editorialTheta, outerTrackR, spotLampY),
+      aimPos: { x: edPos.x, y: edPos.y, z: edPos.z },
+    });
+
     const edGroup = new THREE.Group();
     edGroup.position.set(edPos.x, edPos.y, edPos.z);
     edGroup.rotation.y = editorialTheta - Math.PI / 2;
+
+    // Warm-white/soft-amber backlit halo strictly behind the Editorial Foreword backing panel
+    const edBacklitGeo = buildCurvedBacklitPlaneGeometry(
+      edOuterW * 1.35,
+      edOuterH * 1.35,
+      'outer',
+      outerR,
+      edStandoff,
+      20,
+    );
+    const edHaloMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      map: backlitGlowTexture,
+      transparent: true,
+      opacity: computeBacklitGlowOpacity(0, 0),
+      blending: THREE.AdditiveBlending,
+      depthTest: true,
+      depthWrite: false,
+    });
+    this.editorialHaloMaterial = edHaloMat;
+    const edBacklitMesh = new THREE.Mesh(edBacklitGeo, edHaloMat);
+    edBacklitMesh.renderOrder = 1;
+    edGroup.add(edBacklitMesh);
 
     const edFrameGroup = new THREE.Group();
     edGroup.add(edFrameGroup);
@@ -1805,16 +1986,26 @@ export class GallerySceneEngine {
     const edShadowGeo = new THREE.PlaneGeometry(edW + 0.44, edH + 0.44);
     const edShadow = new THREE.Mesh(edShadowGeo, frameShadowMat);
     edShadow.position.set(0, -0.02, -0.004);
+    edShadow.renderOrder = 0;
     edGroup.add(edShadow);
 
-    const edBackGeo = new THREE.BoxGeometry(edW + 0.14, edH + 0.14, 0.055);
+    // Full-frame solid opaque dark backing panel occluding the backlit glow cleanly
+    const edOpaqueBackingGeo = new THREE.PlaneGeometry(edOuterW, edOuterH);
+    const edOpaqueBackingMesh = new THREE.Mesh(edOpaqueBackingGeo, frameBackingMat);
+    edOpaqueBackingMesh.position.z = 0.002;
+    edOpaqueBackingMesh.renderOrder = 2;
+    edFrameGroup.add(edOpaqueBackingMesh);
+
+    const edBackGeo = new THREE.BoxGeometry(edOuterW, edOuterH, 0.055);
     const edBackMesh = new THREE.Mesh(edBackGeo, oakFrameMat);
-    edBackMesh.position.z = 0.028;
+    edBackMesh.position.z = 0.03;
+    edBackMesh.renderOrder = 2;
     edFrameGroup.add(edBackMesh);
 
     const edFaceGeo = new THREE.PlaneGeometry(edW, edH);
     const edFaceMesh = new THREE.Mesh(edFaceGeo, editorialPanelMat);
-    edFaceMesh.position.z = 0.058;
+    edFaceMesh.position.z = 0.06;
+    edFaceMesh.renderOrder = 2;
     edFrameGroup.add(edFaceMesh);
 
     const edHitGeo = new THREE.PlaneGeometry(edW + 0.24, edH + 0.24);
@@ -1834,7 +2025,10 @@ export class GallerySceneEngine {
     this.disposables.push(
       editorialTex,
       editorialPanelMat,
+      edBacklitGeo,
+      edHaloMat,
       edShadowGeo,
+      edOpaqueBackingGeo,
       edBackGeo,
       edFaceGeo,
       edHitGeo,
@@ -1958,21 +2152,23 @@ export class GallerySceneEngine {
       m.pedestalOakMat.color.copy(DAY_PED_OAK_COLOR).lerp(NIGHT_PED_OAK_COLOR, t);
     }
 
-    // Track spotlight color (#ffd79a) with wide soft penumbra (0.72) spilling gently onto slate walls
+    // Track spotlight warm tungsten gold (#ffcf7d) with wide soft penumbra (0.85)
     for (const entry of this.pooledSpotLights) {
       entry.light.color.copy(DAY_SPOT_COLOR).lerp(NIGHT_SPOT_COLOR, t);
-      entry.light.intensity = 2.6 * (1 - t) + 12.8 * t;
-      entry.light.distance = 12.2 * (1 - t) + 15.0 * t;
-      entry.light.angle = 0.62 * (1 - t) + 0.56 * t;
-      entry.light.penumbra = 0.66 * (1 - t) + 0.72 * t;
+      entry.light.angle = Math.PI / 4;
+      entry.light.penumbra = 0.85;
     }
 
-    // Soft warm wall light pools blending naturally with curved plaster
-    const baseHaloOpacity = 0.2 * (1 - t) + 0.54 * t;
+    // Warm golden-yellow backlit halo opacity behind every frame (0.18 Day -> 0.70 Night, 0.85 hover/focus)
     for (let i = 0; i < this.artworkVisuals.length; i++) {
       const ref = this.artworkVisuals[i];
-      ref.haloMaterial.color.copy(DAY_HALO_COLOR).lerp(NIGHT_HALO_COLOR, t);
-      ref.haloMaterial.opacity = baseHaloOpacity + ref.hoverAmount * (0.14 + 0.14 * t);
+      ref.haloMaterial.opacity = computeBacklitGlowOpacity(t, ref.glowAmount);
+    }
+    if (this.editorialHaloMaterial) {
+      this.editorialHaloMaterial.opacity = computeBacklitGlowOpacity(
+        t,
+        this.editorialGlowAmount,
+      );
     }
 
     if (this.dustMat) {
@@ -2135,6 +2331,7 @@ export class GallerySceneEngine {
       return;
     }
 
+    this.touchWalkVelocity = 0;
     this.locomotion.targetTheta +=
       (normalizedDelta * 0.0088) / RING_CONFIG.centerRadius;
     this.markHasMoved();
@@ -2230,6 +2427,11 @@ export class GallerySceneEngine {
 
     // Track multi-touch pointers for smooth pinch-to-zoom in Book Mode
     if (e.pointerType === 'touch') {
+      this.pointerNormX = 0;
+      this.pointerNormY = 0;
+      this.touchWalkVelocity = 0;
+      this.lastTouchMoveMs = performance.now();
+      this.dragPitchOffset = 0;
       this.activeTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (this.activeTouches.size === 2 && this.viewMode === 'book') {
         const pts = Array.from(this.activeTouches.values());
@@ -2331,10 +2533,15 @@ export class GallerySceneEngine {
       }
     }
 
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      this.pointerNormX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      this.pointerNormY = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+    if (e.pointerType !== 'touch') {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        this.pointerNormX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        this.pointerNormY = ((e.clientY - rect.top) / rect.height) * 2 - 1;
+      }
+    } else {
+      this.pointerNormX = 0;
+      this.pointerNormY = 0;
     }
 
     if (this.isPointerDown) {
@@ -2424,12 +2631,22 @@ export class GallerySceneEngine {
 
       if (this.pointerType === 'touch') {
         if (this.viewMode === 'walking') {
-          this.locomotion.targetTheta -= (dy * 0.03) / RING_CONFIG.centerRadius;
-          this.dragYawOffset = THREE.MathUtils.clamp(
-            this.dragYawOffset + dx * 0.0028,
-            -RING_CONFIG.maxYawRad,
-            RING_CONFIG.maxYawRad,
+          const now = performance.now();
+          const dtSec = Math.max(0.008, (now - this.lastTouchMoveMs) / 1000);
+          this.lastTouchMoveMs = now;
+
+          const touchStep = computeTouchWalkAndLookStep(
+            dx,
+            dy,
+            dtSec,
+            this.dragYawOffset,
+            RING_CONFIG.centerRadius,
           );
+          this.locomotion.targetTheta += touchStep.deltaTheta;
+          this.dragYawOffset = touchStep.nextDragYawOffset;
+          this.dragPitchOffset = 0;
+          this.touchWalkVelocity =
+            this.touchWalkVelocity * 0.55 + touchStep.angularVelocitySample * 0.45;
           if (Math.abs(dy) > 1.5) this.markHasMoved();
         }
       } else if (this.viewMode === 'walking') {
@@ -2507,6 +2724,9 @@ export class GallerySceneEngine {
       this.activeTouches.delete(e.pointerId);
       if (this.activeTouches.size < 2) {
         this.pinchStartDist = 0;
+      }
+      if (performance.now() - this.lastTouchMoveMs > 90) {
+        this.touchWalkVelocity = 0;
       }
     }
 
@@ -2646,14 +2866,24 @@ export class GallerySceneEngine {
 
   private handleResize = () => {
     if (this.disposed) return;
-    const width = this.container.clientWidth || window.innerWidth;
-    const height = this.container.clientHeight || window.innerHeight;
+    const width = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const height = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = width / height;
+    this.camera.fov = computeResponsiveVerticalFov(this.camera.aspect, 78, 50, 88);
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
     );
+    this.renderer.domElement.dataset.cameraFov = this.camera.fov.toFixed(1);
+  };
+
+  private handleOrientationChange = () => {
+    this.handleResize();
+    window.clearTimeout(this.orientationResizeTimeout);
+    this.orientationResizeTimeout = window.setTimeout(() => {
+      this.handleResize();
+    }, 120);
   };
 
   private handleContextLost = (e: Event) => {
@@ -2679,9 +2909,11 @@ export class GallerySceneEngine {
     dom.addEventListener('webglcontextlost', this.handleContextLost);
     dom.addEventListener('webglcontextrestored', this.handleContextRestored);
     window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerUp);
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('orientationchange', this.handleOrientationChange);
   }
 
   private afterDraw(cb: () => void) {
@@ -2867,6 +3099,14 @@ export class GallerySceneEngine {
         this.keysPressed.has('ArrowDown') || this.keysPressed.has('KeyS') ? 1 : 0;
       const keyDir = (forward - backward) as -1 | 0 | 1;
 
+      if (!this.isPointerDown && Math.abs(this.touchWalkVelocity) > 0.0005) {
+        this.locomotion.targetTheta += this.touchWalkVelocity * dt;
+        this.touchWalkVelocity = dampValue(this.touchWalkVelocity, 0, 3.8, dt);
+        if (Math.abs(this.touchWalkVelocity) <= 0.0005) {
+          this.touchWalkVelocity = 0;
+        }
+      }
+
       this.locomotion = stepAngularLocomotion(
         this.locomotion,
         keyDir,
@@ -2876,8 +3116,9 @@ export class GallerySceneEngine {
       );
 
       if (!this.isPointerDown) {
-        this.dragYawOffset = dampValue(this.dragYawOffset, 0, 1.15, dt);
-        this.dragPitchOffset = dampValue(this.dragPitchOffset, 0, 1.15, dt);
+        const springLambda = this.pointerType === 'touch' ? 4.8 : 1.15;
+        this.dragYawOffset = dampValue(this.dragYawOffset, 0, springLambda, dt);
+        this.dragPitchOffset = dampValue(this.dragPitchOffset, 0, springLambda, dt);
       }
 
       const isHoveringTarget =
@@ -2944,118 +3185,81 @@ export class GallerySceneEngine {
             : this.viewMode === 'focused' && this.focusedVisual
               ? this.focusedVisual.slot.theta
               : this.locomotion.currentTheta;
-    const nearestBays = getNearestRingBays(activeTheta, RING_CONFIG.bayCount, 2);
-    const stepTheta = TWO_PI / RING_CONFIG.bayCount;
-    const innerTrackR = INNER_WALL_RADIUS + 1.85;
-    const outerTrackR = OUTER_WALL_RADIUS - 1.85;
-    const lampY = RING_CONFIG.corridorHeight - 0.44;
+    const priorityLightId =
+      this.viewMode === 'character'
+        ? 'ansh'
+        : this.viewMode === 'editorial'
+          ? 'editorial'
+          : this.viewMode === 'book' && this.activeBookPedestal
+            ? `pedestal-${this.activeBookPedestal.book.id}`
+            : this.viewMode === 'focused' && this.focusedVisual
+              ? `painting-${this.focusedVisual.slot.slotId}`
+              : null;
 
-    // Aim pooled ceiling SpotLights tightly onto the 4 nearest framed artworks
-    for (let i = 0; i < nearestBays.length; i++) {
-      const bayIdx = nearestBays[i];
-      const bayTheta = bayIdx * stepTheta;
-      const inEntry = this.pooledSpotLights[i * 2];
-      const outEntry = this.pooledSpotLights[i * 2 + 1];
+    // Dynamically assign our unified pool of 6 active SpotLights to the 6 closest
+    // exhibition subjects (paintings on both walls, Editorial board, pedestals, and Ansh)
+    const nearestTargets = selectNearestSpotlightTargets(
+      activeTheta,
+      this.spotlightTargets,
+      SPOTLIGHT_POOL_SIZE,
+      priorityLightId,
+    );
+    const t = this.nightMix;
 
-      if (inEntry) {
-        const lampPt = getRingPoint(bayTheta, innerTrackR, lampY);
-        const wallPt = getRingPoint(
-          bayTheta,
-          INNER_WALL_RADIUS + 0.08,
-          RING_CONFIG.artworkCenterY,
-        );
-        inEntry.light.position.set(lampPt.x, lampPt.y, lampPt.z);
-        inEntry.target.position.set(wallPt.x, wallPt.y, wallPt.z);
-        inEntry.target.updateMatrixWorld();
-      }
-      if (outEntry) {
-        const lampPt = getRingPoint(bayTheta, outerTrackR, lampY);
-        const wallPt = getRingPoint(
-          bayTheta,
-          OUTER_WALL_RADIUS - 0.08,
-          RING_CONFIG.artworkCenterY,
-        );
-        outEntry.light.position.set(lampPt.x, lampPt.y, lampPt.z);
-        outEntry.target.position.set(wallPt.x, wallPt.y, wallPt.z);
-        outEntry.target.updateMatrixWorld();
-      }
-    }
-
-    // Keep dedicated overhead warm SpotLight aimed onto whichever reading pedestal OR Ansh is closest
-    if (
-      this.pedestalSpotLight &&
-      this.pedestalSpotTarget &&
-      this.bookPedestals.length > 0
-    ) {
-      let nearestPed = this.bookPedestals[0];
-      let minPedDist = Infinity;
-      for (const ped of this.bookPedestals) {
-        const d = Math.abs(shortestAngleDelta(activeTheta, ped.book.theta));
-        if (d < minPedDist) {
-          minPedDist = d;
-          nearestPed = ped;
-        }
+    for (let i = 0; i < this.pooledSpotLights.length; i++) {
+      const slotLight = this.pooledSpotLights[i];
+      const targetEntry = nearestTargets[i];
+      if (!targetEntry) {
+        slotLight.light.intensity = 0;
+        continue;
       }
 
-      const anshDist = this.anshCharacter
-        ? Math.abs(shortestAngleDelta(activeTheta, ANSH_CONFIG.theta))
-        : Infinity;
-      const targetAnsh =
-        this.anshCharacter !== null &&
-        (this.viewMode === 'character' || anshDist < minPedDist);
+      slotLight.light.position.set(
+        targetEntry.lampPos.x,
+        targetEntry.lampPos.y,
+        targetEntry.lampPos.z,
+      );
+      slotLight.target.position.set(
+        targetEntry.aimPos.x,
+        targetEntry.aimPos.y,
+        targetEntry.aimPos.z,
+      );
+      slotLight.target.updateMatrixWorld();
 
-      const t = this.nightMix;
-      this.pedestalSpotLight.color
-        .copy(DAY_PED_SPOT_COLOR)
-        .lerp(NIGHT_PED_SPOT_COLOR, t);
-
-      if (targetAnsh && this.anshCharacter) {
-        const anshLamp = getRingPoint(
-          ANSH_CONFIG.theta - 0.044,
-          RING_CONFIG.centerRadius + ANSH_CONFIG.radialOffset + 0.78,
-          RING_CONFIG.corridorHeight - 0.38,
-        );
-        this.pedestalSpotLight.position.set(anshLamp.x, anshLamp.y, anshLamp.z);
-        this.pedestalSpotTarget.position.set(
-          this.anshCharacter.worldPos.x,
-          1.44,
-          this.anshCharacter.worldPos.z,
-        );
-        this.pedestalSpotTarget.updateMatrixWorld();
-        this.pedestalSpotLight.angle = 0.62 * (1 - t) + 0.58 * t;
-        this.pedestalSpotLight.penumbra = 0.7 * (1 - t) + 0.72 * t;
+      if (targetEntry.kind === 'ansh') {
+        slotLight.light.color.copy(DAY_PED_SPOT_COLOR).lerp(NIGHT_PED_SPOT_COLOR, t);
+        slotLight.light.distance = 12.0;
+        slotLight.light.angle = 0.62 * (1 - t) + 0.58 * t;
+        slotLight.light.penumbra = 0.75;
         const dayInt = this.hoveredCharacter || this.viewMode === 'character' ? 3.2 : 2.1;
         const nightInt = this.hoveredCharacter || this.viewMode === 'character' ? 11.5 : 8.8;
-        this.pedestalSpotLight.intensity = dayInt * (1 - t) + nightInt * t;
+        slotLight.light.intensity = dayInt * (1 - t) + nightInt * t;
+      } else if (targetEntry.kind === 'pedestal') {
+        slotLight.light.color.copy(DAY_PED_SPOT_COLOR).lerp(NIGHT_PED_SPOT_COLOR, t);
+        slotLight.light.distance = 10.5;
+        slotLight.light.angle = 0.52 * (1 - t) + 0.44 * t;
+        slotLight.light.penumbra = 0.75;
+        const isReadingBook =
+          this.viewMode === 'book' && this.activeBookPedestal === targetEntry.pedestal;
+        const isHoveredBook = this.hoveredBook === targetEntry.pedestal;
+        const dayInt = isReadingBook ? 0.95 : isHoveredBook ? 2.0 : 1.25;
+        const nightInt = isReadingBook ? 4.6 : isHoveredBook ? 9.0 : 7.0;
+        slotLight.light.intensity = dayInt * (1 - t) + nightInt * t;
       } else {
-        const lp = getPedestalWorldPosition(
-          nearestPed.book,
-          RING_CONFIG.corridorHeight - 0.88,
-        );
-        const tp = getPedestalWorldPosition(
-          nearestPed.book,
-          BOOK_DIMENSIONS.bookCenterY,
-        );
-        this.pedestalSpotLight.position.set(lp.x, lp.y, lp.z);
-        this.pedestalSpotTarget.position.set(tp.x, tp.y, tp.z);
-        this.pedestalSpotTarget.updateMatrixWorld();
-        this.pedestalSpotLight.angle = 0.52 * (1 - t) + 0.42 * t;
-        this.pedestalSpotLight.penumbra = 0.65 * (1 - t) + 0.7 * t;
-
-        const dayIntensity =
-          this.viewMode === 'book'
-            ? 0.95
-            : this.hoveredBook === nearestPed
-              ? 2.0
-              : 1.25;
-        const nightIntensity =
-          this.viewMode === 'book'
-            ? 4.6
-            : this.hoveredBook === nearestPed
-              ? 9.0
-              : 7.0;
-        this.pedestalSpotLight.intensity =
-          dayIntensity * (1 - t) + nightIntensity * t;
+        // Wall painting or Editorial Foreword board: wide warm tungsten gold wash (#ffcf7d)
+        slotLight.light.color.copy(DAY_SPOT_COLOR).lerp(NIGHT_SPOT_COLOR, t);
+        slotLight.light.distance = 13.5 * (1 - t) + 15.5 * t;
+        slotLight.light.angle = Math.PI / 4;
+        slotLight.light.penumbra = 0.85;
+        const isHighlighted =
+          (targetEntry.kind === 'editorial' &&
+            (this.hoveredEditorial || this.viewMode === 'editorial')) ||
+          (targetEntry.kind === 'painting' &&
+            ((this.hoveredVisual && this.hoveredVisual.slot.slotId === targetEntry.slotId) ||
+              (this.focusedVisual && this.focusedVisual.slot.slotId === targetEntry.slotId)));
+        const dayInt = isHighlighted ? 2.6 : 2.25;
+        const nightInt = isHighlighted ? 8.8 : 7.6;
+        slotLight.light.intensity = dayInt * (1 - t) + nightInt * t;
       }
     }
 
@@ -3083,27 +3287,36 @@ export class GallerySceneEngine {
       );
     }
 
-    const baseHaloOpacity = 0.2 * (1 - this.nightMix) + 0.54 * this.nightMix;
+    // Smoothly animate frame hover lift & warm backlit halo opacity (0.10 Day -> 0.45 Night -> 0.58 Hover/Focus)
     for (let i = 0; i < this.artworkVisuals.length; i++) {
       const ref = this.artworkVisuals[i];
       const isFocused = this.focusedVisual === ref;
       const isHovered = this.hoveredVisual === ref;
       const targetHover = isHovered ? 1 : isFocused ? 0.55 : 0;
+      const targetGlow = isHovered || isFocused ? 1 : 0;
 
       if (Math.abs(ref.hoverAmount - targetHover) > 0.002) {
         ref.hoverAmount = dampValue(ref.hoverAmount, targetHover, 9.0, dt);
         ref.frameRoot.position.z = ref.hoverAmount * 0.026;
-        ref.artMaterial.emissiveIntensity =
-          ref.hoverAmount * (0.045 + this.nightMix * 0.03);
-        ref.haloMaterial.opacity =
-          baseHaloOpacity + ref.hoverAmount * (0.14 + this.nightMix * 0.14);
+      }
+
+      if (Math.abs(ref.glowAmount - targetGlow) > 0.002) {
+        ref.glowAmount = dampValue(ref.glowAmount, targetGlow, 8.5, dt);
+        ref.haloMaterial.opacity = computeBacklitGlowOpacity(
+          this.nightMix,
+          ref.glowAmount,
+        );
       }
     }
 
-    // Subtle warm hover elevation on the clickable Editorial Foreword display
+    // Smooth hover lift & warm backlit halo boost on the clickable Editorial Foreword board
     if (this.editorialPanelMat && this.editorialFrameGroup) {
+      const isEdHighlighted =
+        this.hoveredEditorial || this.viewMode === 'editorial';
       const targetEdHover =
         this.hoveredEditorial ? 1 : this.viewMode === 'editorial' ? 0.35 : 0;
+      const targetEdGlow = isEdHighlighted ? 1 : 0;
+
       if (Math.abs(this.editorialHoverAmount - targetEdHover) > 0.002) {
         this.editorialHoverAmount = dampValue(
           this.editorialHoverAmount,
@@ -3112,8 +3325,22 @@ export class GallerySceneEngine {
           dt,
         );
         this.editorialFrameGroup.position.z = this.editorialHoverAmount * 0.022;
-        this.editorialPanelMat.emissiveIntensity =
-          this.editorialHoverAmount * (0.04 + this.nightMix * 0.035);
+      }
+
+      if (
+        this.editorialHaloMaterial &&
+        Math.abs(this.editorialGlowAmount - targetEdGlow) > 0.002
+      ) {
+        this.editorialGlowAmount = dampValue(
+          this.editorialGlowAmount,
+          targetEdGlow,
+          8.5,
+          dt,
+        );
+        this.editorialHaloMaterial.opacity = computeBacklitGlowOpacity(
+          this.nightMix,
+          this.editorialGlowAmount,
+        );
       }
     }
 
@@ -3137,6 +3364,7 @@ export class GallerySceneEngine {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     window.clearTimeout(this.frameId);
+    window.clearTimeout(this.orientationResizeTimeout);
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('wheel', this.handleWheel);
@@ -3146,9 +3374,11 @@ export class GallerySceneEngine {
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
     window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerUp);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('orientationchange', this.handleOrientationChange);
 
     for (const ped of this.bookPedestals) {
       ped.dispose();

@@ -657,10 +657,10 @@ export default function App() {
       />
 
       {/* Minimalist School Magazine Header, Section Jumper & Audio/Theme Toggles */}
-      <header className="pointer-events-none fixed top-0 left-0 right-0 z-20 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-5 gap-y-1.5 px-4 sm:px-9 py-3.5 sm:py-6">
+      <header className="pointer-events-none fixed top-0 left-0 right-0 z-20 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-3 sm:gap-x-5 gap-y-1 sm:gap-y-1.5 px-3 sm:px-9 py-2.5 sm:py-6">
         <h1 className="pointer-events-auto order-1 flex items-baseline gap-2.5 whitespace-nowrap shrink-0">
           <span
-            className={`font-serif text-lg sm:text-xl font-semibold tracking-[0.06em] transition-colors duration-500 ${
+            className={`font-serif text-base sm:text-xl font-semibold tracking-[0.05em] sm:tracking-[0.06em] transition-colors duration-500 ${
               isNight ? 'text-[#f4efe6]' : 'text-[#1c1917]'
             }`}
           >
@@ -685,7 +685,7 @@ export default function App() {
 
         <nav
           aria-label="Magazine sections"
-          className="pointer-events-auto order-3 sm:order-2 w-full sm:w-auto sm:ml-auto flex items-center justify-between sm:justify-start gap-2 sm:gap-7"
+          className="pointer-events-auto order-3 sm:order-2 w-full sm:w-auto sm:ml-auto flex items-center justify-between sm:justify-start gap-1.5 sm:gap-7"
         >
           {MAGAZINE_SECTIONS.map((section) => {
             const isActive = activeSectionId === section.id;
@@ -694,7 +694,7 @@ export default function App() {
                 key={section.id}
                 type="button"
                 onClick={() => handleJumpToSection(section.id)}
-                className={`relative min-h-9 py-1 text-[10.5px] sm:text-xs tracking-[0.06em] sm:tracking-[0.08em] uppercase transition-colors duration-300 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 ${
+                className={`relative min-h-8 sm:min-h-9 py-0.5 sm:py-1 text-[11px] sm:text-xs tracking-wider sm:tracking-[0.08em] uppercase transition-colors duration-300 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 ${
                   isNight
                     ? isActive
                       ? 'text-[#f7f2e8] font-medium focus-visible:outline-[#f4efe6]'
@@ -716,7 +716,7 @@ export default function App() {
           })}
         </nav>
 
-        <div className="pointer-events-auto order-2 sm:order-3 flex items-center gap-2 sm:gap-5 shrink-0">
+        <div className="pointer-events-auto order-2 sm:order-3 flex items-center gap-1.5 sm:gap-5 shrink-0">
           {/* Subtle vertical divider on desktop */}
           <span
             aria-hidden="true"
@@ -725,7 +725,7 @@ export default function App() {
             }`}
           />
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               data-testid="music-toggle"
@@ -737,7 +737,7 @@ export default function App() {
               title={
                 musicEnabled ? 'Ambient Music On (click to mute)' : 'Play Ambient Music'
               }
-              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 ${
+              className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border transition-colors duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 ${
                 isNight
                   ? musicEnabled
                     ? 'border-[#e6be78]/65 bg-[#26241e]/95 text-[#f7cf86] hover:bg-[#312d25] focus-visible:outline-[#f4efe6]'
@@ -748,9 +748,9 @@ export default function App() {
               }`}
             >
               {musicEnabled ? (
-                <Volume2 className="h-4 w-4" strokeWidth={1.7} />
+                <Volume2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.7} />
               ) : (
-                <VolumeX className="h-4 w-4" strokeWidth={1.7} />
+                <VolumeX className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.7} />
               )}
             </button>
 
@@ -760,16 +760,16 @@ export default function App() {
               onClick={handleToggleTheme}
               aria-label={isNight ? 'Switch to Day Mode' : 'Switch to Night Mode'}
               title={isNight ? 'Day Gallery Mode' : 'Night Gallery Mode'}
-              className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 ${
+              className={`inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border transition-colors duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 ${
                 isNight
                   ? 'border-[#383d4b] bg-[#1e2128]/90 text-[#f5cb7d] hover:bg-[#2a2e38] focus-visible:outline-[#f4efe6]'
                   : 'border-[#d4cbbe] bg-[#f7f4ee]/85 text-[#3b352e] hover:bg-[#ebe4d7] focus-visible:outline-[#1c1917]'
               }`}
             >
               {isNight ? (
-                <Sun className="h-4 w-4" strokeWidth={1.7} />
+                <Sun className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.7} />
               ) : (
-                <Moon className="h-4 w-4" strokeWidth={1.7} />
+                <Moon className="h-3.5 w-3.5 sm:h-4 sm:w-4" strokeWidth={1.7} />
               )}
             </button>
           </div>

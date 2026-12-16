@@ -914,6 +914,78 @@ export function createSpotlightHaloCanvas(): HTMLCanvasElement {
   return canvas;
 }
 
+/**
+ * Generates a high-resolution (512x512) warm amber-gold Gaussian backlit halo
+ * texture meant to sit behind a 3D frame on a 1.35x oversized backing plane.
+ * Radiates `rgba(255, 206, 132, 0.95)` behind the frame perimeter and decays
+ * via a smooth Gaussian curve to exact 0 alpha well before all four edges
+ * so zero rectangular borders ever appear.
+ */
+export function createBacklitGlowCanvas(): HTMLCanvasElement {
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  const img = ctx.createImageData(size, size);
+  const data = img.data;
+  const invHalf = 2 / (size - 1);
+  // Frame covers ~1/1.35 (0.74) of the oversized backing plane;
+  // keep full warm amber radiance right up to the frame silhouette, then Gaussian falloff
+  const innerHalfExtent = 0.66;
+  const sigma = 0.165;
+
+  for (let y = 0; y < size; y++) {
+    const ny = Math.abs(y * invHalf - 1);
+    const dy = Math.max(0, ny - innerHalfExtent);
+    for (let x = 0; x < size; x++) {
+      const nx = Math.abs(x * invHalf - 1);
+      const dx = Math.max(0, nx - innerHalfExtent);
+      const dist = Math.hypot(dx, dy);
+
+      // Pure Gaussian falloff from frame edges outward
+      const gaussian = Math.exp(-((dist / sigma) * (dist / sigma)));
+
+      // Smooth cubic border window guaranteeing exact zero alpha before texture edges
+      const edgeCoord = Math.max(nx, ny);
+      let borderFade = 1;
+      if (edgeCoord >= 0.985) {
+        borderFade = 0;
+      } else if (edgeCoord > 0.86) {
+        const u = (0.985 - edgeCoord) / (0.985 - 0.86);
+        borderFade = u * u * (3 - 2 * u);
+      }
+
+      // Rich golden-yellow tungsten stop ramp:
+      // rgba(255, 195, 85, 0.95) -> rgba(255, 175, 55, 0.45) -> rgba(255, 165, 40, 0)
+      const falloffPos = 1 - gaussian;
+      let gCol: number;
+      let bCol: number;
+      if (falloffPos <= 0.52) {
+        const s = falloffPos / 0.52;
+        gCol = 195 + (175 - 195) * s;
+        bCol = 85 + (55 - 85) * s;
+      } else {
+        const s = (falloffPos - 0.52) / 0.48;
+        gCol = 175 + (165 - 175) * s;
+        bCol = 55 + (40 - 55) * s;
+      }
+
+      const alpha = Math.max(0, Math.min(1, 0.95 * gaussian * borderFade));
+      const idx = (y * size + x) * 4;
+      data[idx] = 255;
+      data[idx + 1] = Math.round(gCol);
+      data[idx + 2] = Math.round(bCol);
+      data[idx + 3] = Math.round(alpha * 255);
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
 export function createFrameShadowCanvas(): HTMLCanvasElement {
   const size = 256;
   const canvas = document.createElement('canvas');

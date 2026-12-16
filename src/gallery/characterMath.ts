@@ -3,6 +3,7 @@ import {
   OUTER_WALL_RADIUS,
   RING_CONFIG,
   RingPoint3,
+  computePortraitStandoffMultiplier,
   getRingPoint,
   shortestAngleDelta,
 } from './ringMath';
@@ -109,8 +110,9 @@ export function computeCharacterConversationPose(
   const halfFovRad = ((fovDegrees / 2) * Math.PI) / 180;
   const tanHalfH = Math.tan(halfFovRad) * Math.max(0.42, aspectRatio);
   const minDistForWidth = (0.46 * character.height) / tanHalfH;
-  const baseDist = Math.max(2.22, character.height * 1.18);
-  const desiredDist = Math.max(baseDist, Math.min(2.92, minDistForWidth));
+  const portraitScale = computePortraitStandoffMultiplier(aspectRatio);
+  const baseDist = Math.max(2.22, character.height * 1.18) * portraitScale;
+  const desiredDist = Math.max(baseDist, Math.min(3.95, minDistForWidth));
 
   // Position camera directly in front of the character along his facing vector
   let camX = charPos.x + fwdX * desiredDist;

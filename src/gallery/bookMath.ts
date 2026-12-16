@@ -3,6 +3,7 @@ import {
   OUTER_WALL_RADIUS,
   RING_CONFIG,
   RingPoint3,
+  computePortraitStandoffMultiplier,
   getRingPoint,
   shortestAngleDelta,
 } from './ringMath';
@@ -135,7 +136,11 @@ export function computeBookReadingPose(
   // between the top masthead bar and the bottom page-turn controls
   const distForHeight = BOOK_DIMENSIONS.spreadHeight / (2 * tanHalfV * 0.61);
   const distForWidth = BOOK_DIMENSIONS.spreadWidth / (2 * tanHalfH * 0.78);
-  const baseDistance = Math.max(distForHeight, distForWidth, 0.78);
+  const portraitScale = computePortraitStandoffMultiplier(aspectRatio);
+  const baseDistance = Math.max(
+    Math.max(distForHeight, 0.78) * portraitScale,
+    distForWidth,
+  );
   const clampedZoom = clampBookZoom(zoom);
   const distance = Math.max(0.32, baseDistance / clampedZoom);
   const clampedPan = clampBookPan(panX, panY, clampedZoom);

@@ -11,11 +11,16 @@ import {
 } from './characterMath';
 import { INNER_WALL_RADIUS, OUTER_WALL_RADIUS, getRingPoint } from './ringMath';
 
-test('Ansh conversational camera pose stays inside corridor walls and faces Ansh cleanly', () => {
+test('Ansh conversational camera pose stays inside corridor walls and scales standoff cleanly on portrait screens', () => {
   const charPos = getCharacterWorldPosition(ANSH_CONFIG, 0);
 
-  for (const aspect of [16 / 9, 4 / 3, 390 / 844]) {
-    const pose = computeCharacterConversationPose(ANSH_CONFIG, aspect, 50);
+  for (const { aspect, fov, maxDist } of [
+    { aspect: 16 / 9, fov: 50, maxDist: 3.0 },
+    { aspect: 4 / 3, fov: 62.5, maxDist: 3.0 },
+    { aspect: 768 / 1024, fov: 88, maxDist: 3.5 },
+    { aspect: 390 / 844, fov: 88, maxDist: 4.2 },
+  ]) {
+    const pose = computeCharacterConversationPose(ANSH_CONFIG, aspect, fov);
     const camR = Math.hypot(pose.position.x, pose.position.z);
 
     assert.ok(
@@ -28,14 +33,23 @@ test('Ansh conversational camera pose stays inside corridor walls and faces Ansh
       pose.position.z - charPos.z,
     );
     assert.ok(
-      dist >= 1.65 && dist <= 3.0,
-      `Conversational distance ${dist} should be comfortable (1.65m–3.0m)`,
+      dist >= 1.65 && dist <= maxDist,
+      `Conversational distance ${dist.toFixed(2)}m should stay within [1.65m, ${maxDist}m] for aspect ${aspect}`,
     );
     assert.ok(
       pose.position.y >= 1.45 && pose.position.y <= 1.72,
       `Eye-level height ${pose.position.y} should feel natural for Ansh's height`,
     );
   }
+
+  const deskPose = computeCharacterConversationPose(ANSH_CONFIG, 16 / 9, 50);
+  const portPose = computeCharacterConversationPose(ANSH_CONFIG, 390 / 844, 88);
+  const deskDist = Math.hypot(deskPose.position.x - charPos.x, deskPose.position.z - charPos.z);
+  const portDist = Math.hypot(portPose.position.x - charPos.x, portPose.position.z - charPos.z);
+  assert.ok(
+    portDist > deskDist * 1.4,
+    `Portrait standoff (${portDist.toFixed(2)}m) should increase cleanly over desktop (${deskDist.toFixed(2)}m)`,
+  );
 });
 
 test('walking path weaves safely around both reading pedestals and Ansh without clipping', () => {

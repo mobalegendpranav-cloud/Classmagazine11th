@@ -53,8 +53,12 @@ test('walking path smoothly curves around all pedestals with safe clearance and 
 
 test('book reading camera pose positions above the inclined open book without clipping walls or pedestal', () => {
   for (const book of MAGAZINE_BOOKS) {
-    for (const aspect of [1440 / 900, 390 / 844]) {
-      const pose = computeBookReadingPose(book, aspect, 50);
+    for (const { aspect, fov } of [
+      { aspect: 1440 / 900, fov: 53.7 },
+      { aspect: 390 / 844, fov: 88 },
+      { aspect: 390 / 844, fov: 50 },
+    ]) {
+      const pose = computeBookReadingPose(book, aspect, fov);
       const camR = Math.hypot(pose.position.x, pose.position.z);
 
       assert.ok(
@@ -70,6 +74,14 @@ test('book reading camera pose positions above the inclined open book without cl
         `Book reading camera must stay below ceiling`,
       );
     }
+
+    // Portrait mobile pulls back further than desktop so full two-page spread fits horizontally
+    const desktopPose = computeBookReadingPose(book, 16 / 9, 50);
+    const portraitPose = computeBookReadingPose(book, 390 / 844, 88);
+    assert.ok(
+      portraitPose.position.y > desktopPose.position.y + 0.25,
+      'Portrait book reading camera must pull back further than desktop',
+    );
   }
 });
 

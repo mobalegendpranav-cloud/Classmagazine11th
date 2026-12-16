@@ -21,6 +21,76 @@ export const OUTER_WALL_RADIUS =
 
 export const TWO_PI = Math.PI * 2;
 
+/** Maximum horizontal look yaw offset on touch devices (±18 degrees) */
+export const TOUCH_MAX_YAW_RAD = (18 * Math.PI) / 180;
+
+/**
+ * Computes a responsive vertical FOV (in degrees) that preserves a consistent
+ * horizontal viewing angle (default 78°) across portrait phones, tablets, and
+ * wide desktop screens, clamped cleanly between 50° and 88°.
+ */
+export function computeResponsiveVerticalFov(
+  aspectRatio: number,
+  targetHFovDeg = 78,
+  minVFovDeg = 50,
+  maxVFovDeg = 88,
+): number {
+  const safeAspect = Math.max(0.25, aspectRatio);
+  const targetHFovRad = (targetHFovDeg * Math.PI) / 180;
+  const vFovRad = 2 * Math.atan(Math.tan(targetHFovRad / 2) / safeAspect);
+  const vFovDeg = (vFovRad * 180) / Math.PI;
+  return Math.max(minVFovDeg, Math.min(maxVFovDeg, vFovDeg));
+}
+
+/**
+ * Returns a portrait standoff distance multiplier (`1 / Math.max(aspect, 0.58)`)
+ * when viewing on portrait screens (`aspect < 1`), and `1` on desktop/landscape.
+ */
+export function computePortraitStandoffMultiplier(aspectRatio: number): number {
+  if (aspectRatio >= 1) return 1;
+  return 1 / Math.max(aspectRatio, 0.58);
+}
+
+export interface TouchWalkAndLookStep {
+  deltaTheta: number;
+  nextDragYawOffset: number;
+  angularVelocitySample: number;
+}
+
+/**
+ * Separates vertical finger swipes (smooth corridor walking forward/backward)
+ * from horizontal finger drags (gentle ±18° clamped yaw glance).
+ */
+export function computeTouchWalkAndLookStep(
+  dx: number,
+  dy: number,
+  dtSec: number,
+  currentDragYawOffset: number,
+  centerRadius: number = RING_CONFIG.centerRadius,
+): TouchWalkAndLookStep {
+  const safeDt = Math.max(0.008, Math.min(0.1, dtSec));
+  // Swiping finger up (dy < 0) moves forward (+theta); swiping down moves backward (-theta)
+  const deltaTheta = -(dy * 0.036) / centerRadius;
+
+  // Attenuate slight horizontal drift during predominantly vertical walking swipes
+  const absDx = Math.abs(dx);
+  const absDy = Math.abs(dy);
+  const horizWeight = absDy > absDx * 2.2 ? 0.22 : 1.0;
+  const nextDragYawOffset = Math.max(
+    -TOUCH_MAX_YAW_RAD,
+    Math.min(TOUCH_MAX_YAW_RAD, currentDragYawOffset + dx * 0.0022 * horizWeight),
+  );
+
+  const rawVelocity = deltaTheta / safeDt;
+  const angularVelocitySample = Math.max(-0.32, Math.min(0.32, rawVelocity));
+
+  return {
+    deltaTheta,
+    nextDragYawOffset,
+    angularVelocitySample,
+  };
+}
+
 export interface RingPoint3 {
   x: number;
   y: number;
@@ -120,7 +190,7 @@ export function computeCurvedWallStandoff(
   if (wallSide === 'outer') {
     return sagitta + 0.024;
   }
-  return 0.018;
+  return 0.024;
 }
 
 export function computeWallSlotPlacement(
@@ -254,10 +324,12 @@ export function computeFocusCameraPose(
 
   const distForHeight = frameOuterHeight / (2 * tanHalfV * 0.62);
   const distForWidth = frameOuterWidth / (2 * tanHalfH * 0.68);
+  const portraitScale = computePortraitStandoffMultiplier(aspectRatio);
+  const baseDistance = Math.max(distForHeight, 2.7) * portraitScale;
 
   const focusDistance = Math.min(
-    Math.max(distForHeight, distForWidth, 2.7),
-    RING_CONFIG.corridorWidth - 2.2,
+    Math.max(baseDistance, distForWidth),
+    RING_CONFIG.corridorWidth - 1.6,
   );
 
   const focusY = slot.position.y - 0.06;
@@ -310,8 +382,10 @@ export function computeEditorialBoardFocusPose(
 
   const distForHeight = boardOuterHeight / (2 * tanHalfV * 0.72);
   const distForWidth = boardOuterWidth / (2 * tanHalfH * 0.76);
+  const portraitScale = computePortraitStandoffMultiplier(aspectRatio);
+  const baseDistance = Math.max(distForHeight, 2.5) * portraitScale;
   // Clamp <= 4.1m so camera stays strictly clear of Ansh on the inner side (r ≈ 36.65)
-  const focusDistance = Math.min(Math.max(distForHeight, distForWidth, 2.5), 4.1);
+  const focusDistance = Math.min(Math.max(baseDistance, distForWidth), 4.1);
 
   const inwardNx = -Math.cos(boardTheta);
   const inwardNz = Math.sin(boardTheta);
@@ -390,3 +464,57 @@ export function getAdjacentArtworkIndex(
   if (totalArtworks <= 0) return 0;
   return positiveMod(currentIndex + delta, totalArtworks);
 }
+
+export const SPOTLIGHT_POOL_SIZE = 6;
+export const BACKLIT_GLOW_DAY_OPACITY = 0.18;
+export const BACKLIT_GLOW_NIGHT_OPACITY = 0.7;
+export const BACKLIT_GLOW_HIGHLIGHT_OPACITY = 0.85;
+
+/**
+ * Selects up to `maxLights` (default 6) closest lighting targets around `activeTheta`
+ * using shortest circular angular distance. An optional `priorityId` (such as a
+ * currently focused painting, book pedestal, Editorial board, or Ansh) is guaranteed
+ * inclusion in the active pool.
+ */
+export function selectNearestSpotlightTargets<
+  T extends { readonly id: string; readonly theta: number },
+>(
+  activeTheta: number,
+  candidates: readonly T[],
+  maxLights: number = SPOTLIGHT_POOL_SIZE,
+  priorityId?: string | null,
+): T[] {
+  if (maxLights <= 0 || candidates.length === 0) return [];
+
+  const ranked = candidates.map((item) => ({
+    item,
+    isPriority: priorityId != null && item.id === priorityId,
+    dist: Math.abs(shortestAngleDelta(activeTheta, item.theta)),
+  }));
+
+  ranked.sort((a, b) => {
+    if (a.isPriority !== b.isPriority) return a.isPriority ? -1 : 1;
+    if (Math.abs(a.dist - b.dist) > 1e-9) return a.dist - b.dist;
+    return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+  });
+
+  return ranked.slice(0, maxLights).map((entry) => entry.item);
+}
+
+/**
+ * Computes backlit halo opacity behind each framed canvas / Editorial board:
+ * - Day Mode (`nightMix = 0`): 0.18
+ * - Night Mode (`nightMix = 1`): 0.70
+ * - Hovered or focused (`highlightAmount -> 1`): smoothly boosts to 0.85
+ */
+export function computeBacklitGlowOpacity(
+  nightMix: number,
+  highlightAmount = 0,
+): number {
+  const t = Math.max(0, Math.min(1, nightMix));
+  const h = Math.max(0, Math.min(1, highlightAmount));
+  const baseOpacity =
+    BACKLIT_GLOW_DAY_OPACITY * (1 - t) + BACKLIT_GLOW_NIGHT_OPACITY * t;
+  return baseOpacity + (BACKLIT_GLOW_HIGHLIGHT_OPACITY - baseOpacity) * h;
+}
+

@@ -142,3 +142,108 @@ test('Editorial Board focus pose frames the outer wall straight-on while staying
   }
 });
 
+test('computeResponsiveVerticalFov preserves horizontal framing on portrait mobile and tablet screens while clamping [50, 88]', async () => {
+  const { computeResponsiveVerticalFov } = await import('./ringMath');
+
+  // 16:9 desktop clamps to 50° (unchanged desktop experience)
+  assert.equal(computeResponsiveVerticalFov(1920 / 1080), 50);
+  // Landscape phone clamps to 50°
+  assert.equal(computeResponsiveVerticalFov(844 / 390), 50);
+  // Landscape tablet widens gently (~62.5°)
+  const tabletLandFov = computeResponsiveVerticalFov(1024 / 768);
+  assert.ok(tabletLandFov > 60 && tabletLandFov < 65, `Expected ~62.5°, got ${tabletLandFov}`);
+  // Portrait tablet & phone widen up to 88° ceiling to eliminate tunnel vision
+  assert.equal(computeResponsiveVerticalFov(768 / 1024), 88);
+  assert.equal(computeResponsiveVerticalFov(390 / 844), 88);
+});
+
+test('computePortraitStandoffMultiplier leaves desktop untouched and increases standoff on portrait screens', async () => {
+  const { computePortraitStandoffMultiplier } = await import('./ringMath');
+
+  assert.equal(computePortraitStandoffMultiplier(1440 / 900), 1);
+  assert.equal(computePortraitStandoffMultiplier(1.0), 1);
+  assert.ok(Math.abs(computePortraitStandoffMultiplier(0.75) - 1 / 0.75) < 1e-6);
+  assert.ok(Math.abs(computePortraitStandoffMultiplier(390 / 844) - 1 / 0.58) < 1e-6);
+
+  // Portrait painting focus pulls back further than desktop at same FOV to avoid horizontal clipping
+  const slots = createRingArtworkSlots([2.64], 24);
+  const desktopPose = computeFocusCameraPose(slots[0], 2.64, 1.98, 16 / 9, 50);
+  const portraitPose = computeFocusCameraPose(slots[0], 2.64, 1.98, 390 / 844, 88);
+  const deskDist = Math.hypot(
+    desktopPose.position.x - slots[0].position.x,
+    desktopPose.position.z - slots[0].position.z,
+  );
+  const portDist = Math.hypot(
+    portraitPose.position.x - slots[0].position.x,
+    portraitPose.position.z - slots[0].position.z,
+  );
+  assert.ok(portDist > deskDist, `Portrait standoff (${portDist.toFixed(2)}m) must exceed desktop (${deskDist.toFixed(2)}m)`);
+});
+
+test('touch walk/look math drives corridor locomotion vertically and clamps horizontal glance to ±18°', async () => {
+  const { TOUCH_MAX_YAW_RAD, computeTouchWalkAndLookStep } = await import('./ringMath');
+
+  assert.ok(Math.abs(TOUCH_MAX_YAW_RAD - (18 * Math.PI) / 180) < 1e-6);
+
+  // Swiping up (dy < 0) advances forward (+theta) with positive inertia velocity
+  const walkUp = computeTouchWalkAndLookStep(0, -120, 0.016, 0);
+  assert.ok(walkUp.deltaTheta > 0);
+  assert.ok(walkUp.angularVelocitySample > 0 && walkUp.angularVelocitySample <= 0.32);
+
+  // Swiping down (dy > 0) moves backward (-theta) with negative inertia velocity
+  const walkDown = computeTouchWalkAndLookStep(0, 120, 0.016, 0);
+  assert.ok(walkDown.deltaTheta < 0);
+  assert.ok(walkDown.angularVelocitySample < 0 && walkDown.angularVelocitySample >= -0.32);
+
+  // Extreme horizontal drag stays strictly clamped within ±18°
+  const lookRight = computeTouchWalkAndLookStep(2000, 0, 0.016, 0);
+  assert.equal(lookRight.nextDragYawOffset, TOUCH_MAX_YAW_RAD);
+  const lookLeft = computeTouchWalkAndLookStep(-2000, 0, 0.016, 0);
+  assert.equal(lookLeft.nextDragYawOffset, -TOUCH_MAX_YAW_RAD);
+});
+
+test('selectNearestSpotlightTargets caps at 6 closest targets across 2π wrap and honors priority target', async () => {
+  const { selectNearestSpotlightTargets, SPOTLIGHT_POOL_SIZE } = await import('./ringMath');
+  assert.equal(SPOTLIGHT_POOL_SIZE, 6);
+
+  const candidates = [
+    { id: 'inner-0', theta: 0.0 },
+    { id: 'outer-0', theta: 0.0 },
+    { id: 'inner-1', theta: 0.26 },
+    { id: 'outer-1', theta: 0.26 },
+    { id: 'inner-23', theta: TWO_PI - 0.26 },
+    { id: 'outer-23', theta: TWO_PI - 0.26 },
+    { id: 'ped-1', theta: 0.12 },
+    { id: 'editorial', theta: 4.02 },
+    { id: 'far-1', theta: Math.PI },
+  ];
+
+  // Near theta = 0.05, wrap-around bay 23 and bay 0/1 + pedestal compete for top 6
+  const nearZero = selectNearestSpotlightTargets(0.05, candidates, 6);
+  assert.equal(nearZero.length, 6);
+  assert.ok(nearZero.some((c) => c.id === 'inner-0'));
+  assert.ok(nearZero.some((c) => c.id === 'outer-0'));
+  assert.ok(nearZero.some((c) => c.id === 'ped-1'));
+  assert.ok(!nearZero.some((c) => c.id === 'far-1'));
+
+  // Priority target is always guaranteed a spotlight slot
+  const withPriority = selectNearestSpotlightTargets(0.05, candidates, 6, 'editorial');
+  assert.equal(withPriority.length, 6);
+  assert.equal(withPriority[0].id, 'editorial');
+});
+
+test('computeBacklitGlowOpacity maps Day (0.18) -> Night (0.70) and boosts to 0.85 on hover/focus', async () => {
+  const { computeBacklitGlowOpacity } = await import('./ringMath');
+
+  assert.ok(Math.abs(computeBacklitGlowOpacity(0, 0) - 0.18) < 1e-6);
+  assert.ok(Math.abs(computeBacklitGlowOpacity(1, 0) - 0.7) < 1e-6);
+  assert.ok(Math.abs(computeBacklitGlowOpacity(0.5, 0) - 0.44) < 1e-6);
+  assert.ok(Math.abs(computeBacklitGlowOpacity(1, 1) - 0.85) < 1e-6);
+  assert.ok(Math.abs(computeBacklitGlowOpacity(0, 1) - 0.85) < 1e-6);
+  // Clamping out-of-range inputs safely
+  assert.ok(Math.abs(computeBacklitGlowOpacity(-2, -1) - 0.18) < 1e-6);
+  assert.ok(Math.abs(computeBacklitGlowOpacity(5, 3) - 0.85) < 1e-6);
+});
+
+
+
